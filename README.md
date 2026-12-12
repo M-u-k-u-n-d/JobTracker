@@ -1,488 +1,128 @@
 # Job Application Tracker
 
-## The Big-Picture Order (and Why)
+A personal job application dashboard that scans recent Gmail message metadata, classifies likely application updates with Gemini, and stores them in Supabase. The app does not fetch email bodies.
 
-Build in this order:
+## Current features
 
-**1. Database Schema → 2. Auth (Google OAuth + Supabase) → 3. Backend Logic (Fetch + Classify Emails) → 4. Frontend (React Dashboard)**
+- Google sign-in through Supabase Auth with Gmail read-only access.
+- Recent Gmail metadata sync with sender and subject pre-filters.
+- Gemini classification runs in a Supabase Edge Function; its API key is not sent to the browser.
+- Google refresh tokens are encrypted by the Edge Function before storage in a private table.
+- Supabase-backed Kanban board with search, status changes, manual company/role edits, and delete.
+- Manual application entry and optional automatic sync on page load (enabled by default; toggle in the dashboard).
+- Unique `(user_id, email_thread_id)` index makes sync deduplication safe across retries.
 
-Why this order: your frontend is just a *display* for data. If you build the UI first, you'll end up hardcoding fake data, then rebuilding the UI anyway once you see what real data actually looks like. Design the data shape first, get real data flowing into it, *then* build the screen that shows it.
+## Architecture
 
-This also means every step you complete is independently testable — you're never debugging five layers at once.
-
----
-
-## Step 0 — Project Setup
-
-### 1. Install Node.js
-
-Install Node.js v18+ if you don't have it.
-
-Check your version:
-
-```bash
-node -v
+```text
+React + Vite browser
+  ├─ Supabase Auth (Google OAuth)
+  ├─ Supabase Postgres (RLS scoped to auth.uid())
+  └─ Supabase Edge Function: gmail-sync
+       ├─ Google token refresh
+       ├─ Gmail metadata API
+       ├─ sender/subject pre-filters
+       ├─ Gemini classification
+       └─ idempotent application inserts
 ```
 
-### 2. Create the React App
+## Local setup
 
-```bash
-npm create vite@latest job-tracker -- --template react
-cd job-tracker
-npm install
+Requirements: Node.js and npm, Deno (the pinned `deno` npm package is installed by `npm install`), a Supabase project, and a Google Cloud OAuth client with the Gmail API enabled. Local development runs the frontend and Edge Function on your machine, while Supabase Auth and Postgres use the configured Supabase project.
+
+1. Install dependencies with `npm install`.
+2. Copy `.env.example` to `.env` and provide the Supabase URL and publishable/anon key. Keep `VITE_GMAIL_SYNC_URL=http://127.0.0.1:8000` for the local function.
+3. In Supabase Auth, configure Google with the Google OAuth client ID and secret. Add the Supabase callback URL shown in the Supabase dashboard to the Google OAuth client's authorized redirect URIs.
+4. Add `http://127.0.0.1:5173/**` to Supabase Auth's allowed redirect URLs for local sign-in. The app returns to its current local origin after Google consent.
+5. Set the OAuth consent screen to External and add your Google account as a test user while developing.
+6. Apply the SQL migration below to the Supabase project.
+7. Copy `.env.local.example` to `.env.local` and fill in the server-only credentials. Do not add `VITE_` to these secrets.
+8. Start the function and frontend in two terminals with the commands below.
+
+```sh
+# Terminal 1: local Gmail sync function, listens on http://127.0.0.1:8000
+npm run dev:sync
+
+# Terminal 2: local React app, listens on http://127.0.0.1:5173
+npm run dev
 ```
 
-### 3. Install Tailwind CSS
+The local function validates Supabase user sessions and writes to that project's database. It does not require Docker or the Supabase CLI. The first run downloads the Edge Function's Deno dependency from esm.sh.
 
-```bash
-npm install -D tailwindcss postcss autoprefixer
-npx tailwindcss init -p
+### Browser environment
+
+Only public Supabase connection settings and the local function URL belong in the Vite environment. Never prefix a secret with `VITE_`; Vite embeds `VITE_` values into browser JavaScript.
+
+```env
+VITE_SUPABASE_URL=https://your-project.supabase.co
+VITE_SUPABASE_ANON_KEY=your-public-anon-or-publishable-key
+VITE_GMAIL_SYNC_URL=http://127.0.0.1:8000
 ```
 
-### 4. Set Up GitHub
+Server-only values for local Edge Function development go in `.env.local`; use `.env.local.example` as the template. Set `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_SECRET_KEY`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GEMINI_API_KEY`, and a random `TOKEN_ENCRYPTION_KEY` there. These are read by Deno and are not included in the Vite client bundle. The project secret key bypasses RLS, so it must stay server-side.
 
-Create a GitHub repository for the project before writing real code.
+The existing `.env` is ignored by Git. Do not commit it.
 
-Commit early and commit often — Git is your undo button and this project can also become a portfolio piece.
+## Supabase setup
 
----
+The existing `applications` table should have these columns:
 
-## Step 1 — Design the Database Schema
-
-Before writing application code, create a Supabase project and design the data shape.
-
-Open [Supabase](https://supabase.com/) and create a free project.
-
-For the MVP, one table is enough:
-
-### `applications` Table
-
-| Column | Type | Description |
+| Column | Type | Notes |
 |---|---|---|
-| `id` | uuid | Primary key, auto-generated |
-| `user_id` | uuid | Links to the logged-in user |
-| `company` | text | Example: `Google` |
-| `role` | text | Example: `Frontend Engineer` |
-| `status` | text | `applied`, `in_progress`, `rejected`, or `selected` |
-| `email_thread_id` | text | Gmail message/thread ID used to avoid processing the same email repeatedly |
-| `source_snippet` | text | Email subject/snippet that led to the classification |
-| `last_updated` | timestamp | When the status was last changed |
-| `created_at` | timestamp | Defaults to `now()` |
+| `id` | uuid | Primary key, generated by default |
+| `created_at` | timestamptz | Defaults to `now()` |
+| `user_id` | uuid | References `auth.users(id)` |
+| `company` | text | Company name |
+| `role` | text | Job title; can be empty |
+| `status` | text | `applied`, `in_progress`, `rejected`, `selected` |
+| `email_thread_id` | text | Gmail thread ID; nullable for manually added records |
+| `source_snippet` | text | Short Gmail snippet; nullable |
+| `last_updated` | timestamptz | Defaults to `now()` |
 
-For an MVP, you can create the table using the Supabase Table Editor.
+Enable RLS and keep the existing user-scoped INSERT and SELECT policies. Apply `supabase/migrations/202612110001_application_security.sql` to add a unique user/thread index, UPDATE and DELETE policies, and a private encrypted-token table. If the unique index fails, first remove duplicate non-null `(user_id, email_thread_id)` rows. The migration intentionally does not delete or merge application data.
 
-### Why This Step Matters
+Apply the migration using the Supabase SQL Editor or, if installed and linked, the CLI:
 
-Once this table exists, manually insert 2–3 fake rows through Supabase.
-
-You can then build the frontend against real database data even before Gmail integration is complete.
-
-This also allows frontend and backend development to progress independently.
-
----
-
-## Step 2 — Authentication (Google OAuth)
-
-Google OAuth is one of the more important setup steps, but Supabase can handle most of the authentication flow.
-
-### 1. Create a Google Cloud Project
-
-Go to [Google Cloud Console](https://console.cloud.google.com/) and create a new project.
-
-### 2. Enable Gmail API
-
-Go to:
-
-**APIs & Services → Library → Gmail API → Enable**
-
-### 3. Configure OAuth Consent Screen
-
-Go to:
-
-**APIs & Services → OAuth consent screen**
-
-Configure:
-
-- User type: **External**
-- Add your application name
-- Add your email address
-- Add the required Gmail read-only scope
-- Add your own Gmail account under **Test users**
-
-For a personal development project, adding yourself as a test user is sufficient while the app remains in testing.
-
-### 4. Create OAuth Client ID
-
-Go to:
-
-**APIs & Services → Credentials → Create Credentials → OAuth Client ID**
-
-Choose:
-
-**Application type: Web application**
-
-Add your local development redirect URI as required by your Supabase OAuth configuration.
-
-> Do not commit the Google Client Secret to GitHub. Store secrets in environment variables or the appropriate Supabase/Vercel secret configuration.
-
-### How Authentication Connects to Supabase
-
-Supabase provides built-in Google OAuth support.
-
-After configuring Google as an authentication provider in Supabase, your frontend can initiate login using:
-
-```javascript
-supabase.auth.signInWithOAuth({
-  provider: "google"
-});
+```sh
+supabase db push
 ```
 
-Supabase handles the OAuth redirect, token exchange, and session management.
+When deploying the function, set the same server-only values as Supabase Edge Function secrets. For local development, put them in `.env.local` instead:
 
-### Test Authentication in Isolation
+- `GOOGLE_CLIENT_ID`: OAuth web client ID configured in Supabase Auth.
+- `GOOGLE_CLIENT_SECRET`: matching OAuth web client secret.
+- `GEMINI_API_KEY`: Gemini API key.
+- `TOKEN_ENCRYPTION_KEY`: base64 encoding of 32 cryptographically random bytes. Generate one with `openssl rand -base64 32` and keep a protected backup. If this key is lost or changed, stored refresh tokens cannot be decrypted and users must reconnect Google.
 
-Before building the dashboard:
+The hosted Supabase Edge Function runtime supplies Supabase API keys automatically. The local runner reads them from `.env.local`. A `SUPABASE_SERVICE_ROLE_KEY` legacy key is also accepted, but `SUPABASE_SECRET_KEY` is preferred.
 
-1. Create a simple **Sign in with Google** button.
-2. Complete the Google login flow.
-3. Confirm that the authenticated user's information is available.
-4. Check the browser console or Supabase session.
-5. Only move forward once authentication works.
+## Gmail token behavior
 
----
+The browser receives the Google provider refresh token during a fresh OAuth flow and immediately sends it to the authenticated Edge Function. The function encrypts it with AES-GCM and stores it in `google_provider_tokens`, a table with RLS enabled and no client policies. On sync, the function decrypts it, exchanges it for a short-lived access token, fetches message metadata, classifies candidates, and inserts rows. The app stores no Google token in local storage.
 
-## Step 3 — Backend Logic
+Supabase Auth manages the Supabase session, but it does not refresh the Google provider token. Google external OAuth apps in Testing mode generally issue Gmail-scoped refresh tokens that expire after seven days; in that state the user needs to reconnect weekly. Publishing/verification requirements depend on the requested Google scopes and how the app is distributed. See [Google's OAuth documentation](https://developers.google.com/identity/protocols/oauth2) and [Supabase's Google provider guide](https://supabase.com/docs/guides/auth/social-sign-in/auth-google).
 
-You don't need a traditional always-running backend server such as Express for this project.
+## Deployment
 
-Use one of:
+1. Push the repository to GitHub.
+2. Import the repository into Vercel and set only `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` as browser build variables.
+3. Add the production site URL to Supabase Auth's Site URL and allowed redirect URLs.
+4. Add the production origin to the Google OAuth client's authorized JavaScript origins. Keep the Supabase callback URL among its authorized redirect URIs.
+5. Deploy Supabase migrations and Edge Function separately; Vercel hosts the frontend, not the Supabase function.
+6. Sign in on the deployed site and do one sync to confirm OAuth and function secrets are configured.
 
-- **Supabase Edge Functions**
-- **Vercel Serverless Functions**
+## Useful next features
 
-The backend should keep Google API credentials and other sensitive operations away from the frontend.
+- Manual application creation is included for jobs found outside Gmail.
+- **Sync history and retry reporting** so failed classifications are visible without opening browser logs.
+- **Gmail date window and company filters** to let the user control scan scope.
+- **Application timeline** showing each email update rather than replacing a status silently.
+- **Export to CSV** for portability and interview preparation.
 
-### Backend Workflow
+## Commands
 
-The backend function performs three main tasks:
-
-#### 1. Fetch Emails
-
-Call the Gmail API and retrieve relevant emails.
-
-A possible Gmail query is:
-
-```text
-category:primary newer_than:90d
+```sh
+npm run dev
+npm run build
+npm run lint
 ```
-
-You can later add keywords and sender/domain filters to improve results.
-
-#### 2. Classify Emails
-
-Start with rule-based classification:
-
-- Sender/domain matching
-- Subject keyword matching
-- Email body keyword matching
-
-Only use an LLM API for ambiguous cases.
-
-Example statuses:
-
-```text
-applied
-in_progress
-rejected
-selected
-```
-
-#### 3. Write to Supabase
-
-Insert new job applications or update existing applications in the `applications` table.
-
-Use `email_thread_id` to prevent duplicate processing.
-
-### Build and Test These Separately
-
-#### Email Fetch Test
-
-Write a small function that:
-
-1. Fetches 5 emails.
-2. Extracts their subjects.
-3. Prints them to the console.
-
-#### Classification Test
-
-Create a function that accepts:
-
-```text
-sender + subject + snippet
-```
-
-and returns a predicted status.
-
-Test it against around 10 real example emails.
-
-#### Supabase Insert Test
-
-Create a function that inserts a fake application into Supabase.
-
-Only after all three pieces work independently should you connect them into one backend workflow.
-
----
-
-## Step 4 — Frontend (React + Tailwind)
-
-Now build the UI.
-
-### Recommended Folder Structure
-
-```text
-job-tracker/
-├── src/
-│   ├── components/
-│   │   ├── ApplicationCard.jsx
-│   │   ├── StatusColumn.jsx
-│   │   ├── Dashboard.jsx
-│   │   └── LoginButton.jsx
-│   ├── lib/
-│   │   └── supabaseClient.js
-│   ├── hooks/
-│   │   └── useApplications.js
-│   ├── App.jsx
-│   └── main.jsx
-├── .env
-├── .gitignore
-├── package.json
-└── tailwind.config.js
-```
-
-### Frontend Build Order
-
-#### 1. `supabaseClient.js`
-
-Create one Supabase client and export it for use throughout the application.
-
-#### 2. `LoginButton.jsx`
-
-Create the Google sign-in button and confirm authentication works.
-
-#### 3. `useApplications.js`
-
-Create a hook that retrieves rows from the `applications` table.
-
-Test this using the fake rows created in Step 1.
-
-#### 4. `ApplicationCard.jsx`
-
-Display:
-
-- Company
-- Role
-- Status
-
-Do not worry about styling yet.
-
-#### 5. `StatusColumn.jsx` and `Dashboard.jsx`
-
-Group applications by status into a Kanban-style dashboard.
-
-Example:
-
-```text
-Applied | In Progress | Selected | Rejected
-```
-
-#### 6. Style with Tailwind
-
-Only after the application logic works, add styling and polish.
-
----
-
-## Step 5 — Deployment
-
-### 1. Push to GitHub
-
-```bash
-git add .
-git commit -m "Initial job tracker setup"
-git push
-```
-
-### 2. Deploy to Vercel
-
-Go to [Vercel](https://vercel.com/), import the GitHub repository, and configure your environment variables.
-
-Typical variables include:
-
-```env
-VITE_SUPABASE_URL=your_supabase_url
-VITE_SUPABASE_ANON_KEY=your_supabase_anon_key
-```
-
-> Never commit `.env` files containing secrets.
-
-### 3. Deploy
-
-Vercel will provide a production URL such as:
-
-```text
-https://your-project.vercel.app
-```
-
-### 4. Update OAuth Configuration
-
-After deployment, update the Google/Supabase OAuth configuration with the production redirect URL required by your authentication setup.
-
----
-
-## Environment Variables
-
-Create a `.env` file locally:
-
-```env
-VITE_SUPABASE_URL=your_supabase_url
-VITE_SUPABASE_ANON_KEY=your_supabase_anon_key
-```
-
-Make sure `.env` is included in `.gitignore`:
-
-```gitignore
-.env
-.env.local
-.env.*.local
-```
-
----
-
-## Supabase Callback URL
-
-The Supabase authentication callback URL currently used by the project is:
-
-```text
-https://thbxxzipjnwiwfkdqtnz.supabase.co/auth/v1/callback
-```
-
-Use the callback URL exactly where required by the Supabase/Google OAuth configuration.
-
----
-
-## Security Note
-
-A Google OAuth **client secret was included in the original project notes**. It has intentionally **not been included in this README**.
-
-If that client secret has ever been shared publicly, committed to Git, or exposed anywhere outside a secure secret store:
-
-1. Go to Google Cloud Console.
-2. Rotate/regenerate the OAuth client secret.
-3. Update the secret in the appropriate environment/configuration.
-4. Remove the old secret from Git history if it was ever committed.
-5. Never put OAuth client secrets directly in the README.
-
----
-
-## Development Checklist
-
-- [ ] Create React/Vite project
-- [ ] Install dependencies
-- [ ] Create Supabase project
-- [ ] Create `applications` table
-- [ ] Insert test application records
-- [ ] Create Google Cloud project
-- [ ] Enable Gmail API
-- [ ] Configure Google OAuth
-- [ ] Connect Google OAuth to Supabase
-- [ ] Test Google login
-- [ ] Create Gmail email-fetching function
-- [ ] Create email classification logic
-- [ ] Create Supabase insert/update function
-- [ ] Connect backend workflow
-- [ ] Create Supabase client
-- [ ] Create application-fetching hook
-- [ ] Build application card
-- [ ] Build Kanban columns
-- [ ] Build dashboard
-- [ ] Add Tailwind styling
-- [ ] Push project to GitHub
-- [ ] Deploy to Vercel
-- [ ] Configure production OAuth redirect
-- [ ] Verify production deployment
-
----
-
-## Suggested Architecture
-
-```text
-                    ┌──────────────────┐
-                    │      Google      │
-                    │   OAuth + Gmail  │
-                    └────────┬─────────┘
-                             │
-                             ▼
-                    ┌──────────────────┐
-                    │     Supabase     │
-                    │      Auth        │
-                    └────────┬─────────┘
-                             │
-                             ▼
-┌──────────────┐     ┌──────────────────┐
-│    Gmail     │────▶│ Backend Function │
-│     API      │     │ Fetch + Classify │
-└──────────────┘     └────────┬─────────┘
-                              │
-                              ▼
-                    ┌──────────────────┐
-                    │    Supabase      │
-                    │   Applications   │
-                    │      Table       │
-                    └────────┬─────────┘
-                             │
-                             ▼
-                    ┌──────────────────┐
-                    │ React Dashboard  │
-                    │  + Tailwind CSS  │
-                    └──────────────────┘
-```
-
----
-
-## Development Philosophy
-
-Each step should be a small, independently testable milestone.
-
-Avoid building the entire application at once.
-
-If something breaks, you should be able to identify the layer responsible:
-
-```text
-Database
-   ↓
-Authentication
-   ↓
-Backend
-   ↓
-Frontend
-   ↓
-Deployment
-```
-
-This approach prevents debugging multiple systems simultaneously.
-
----
-
-## Rough Time Estimate
-
-For a beginner working part-time:
-
-| Step | Estimated Time |
-|---|---|
-| Step 0 — Project Setup | ~30 minutes |
-| Step 1 — Database | ~1–2 hours |
-| Step 2 — Authentication | ~2–4 hours |
-| Step 3 — Backend | Several evenings |
-| Step 4 — Frontend | ~1 weekend |
-| Step 5 — Deployment | ~1 afternoon |
-
-The email classification logic will likely require the most iteration because real job-related emails can have many different formats.
